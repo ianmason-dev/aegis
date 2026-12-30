@@ -1,43 +1,106 @@
 # Aegis
 
-Aegis is an educational object-storage project in Go. The first milestone is a local HTTP service backed by PostgreSQL and four disk-backed storage-node processes with a fixed replication factor of three. It is not production storage and does not claim full S3 compatibility or machine-level durability.
+Aegis is a Go object-storage project exploring content-defined chunking, deduplication, replication, and repair. It exposes a small S3-style HTTP API and stores chunk bytes on separate storage-node processes.
 
-## Current slice
+> **Status:** active portfolio project. The local object API, chunking, upload staging, and garbage collection have passed earlier Compose smoke checks. The current four-node placement and repair changes still need a fresh end-to-end run; Docker Desktop on the development Mac is out of disk space. This project is not production storage and does not claim full S3 compatibility or machine-level durability.
 
-Implemented so far: local bucket create/delete, object PUT/GET/HEAD/DELETE, bucket and object listing, SHA-256 verification at the storage node and gateway, PostgreSQL metadata, and a 64 MiB request limit. Objects use FastCDC by default (256 KiB minimum, 1 MiB average, 4 MiB maximum; set `AEGIS_CHUNKING=fixed` in Compose to use the 1 MiB comparison baseline) with ordered manifests and SHA-256 chunk identity/integrity. Identical chunks are stored once by digest; deduplicated chunks are tracked by the manifest; unreachable chunks are held for a five-minute grace period before the gateway garbage collector reclaims them. The endpoint does not implement AWS Signature Version 4. Bindings are restricted to localhost by the Compose file.
+## Architecture
 
-## Run locally
-
-Install and start Docker Desktop, then from this directory:
-
-```sh
-docker compose -f deploy/docker-compose.yml up --build
+```mermaid
+flowchart LR
+    Client[HTTP client / S3-style requests] --> Gateway[Aegis gateway<br/>Go]
+    Gateway --> Meta[(PostgreSQL<br/>object heads and manifests)]
+    Gateway --> N1[Storage node 1]
+    Gateway --> N2[Storage node 2]
+    Gateway --> N3[Storage node 3]
+    Gateway --> N4[Storage node 4]
+    N1 -. health and repair .-> Gateway
+    N2 -. health and repair .-> Gateway
+    N3 -. health and repair .-> Gateway
+    N4 -. health and repair .-> Gateway
 ```
 
-The gateway listens on `http://127.0.0.1:8080`. Basic smoke commands:
+The gateway chunks uploads with FastCDC, identifies each chunk with SHA-256, and stores an ordered manifest in PostgreSQL. The local configuration has four storage nodes and a target replication factor of three. Uploads are designed to wait for three selected healthy replicas before committing the object. The gateway also tracks staged uploads and delays garbage collection of unreachable chunks for five minutes.
+
+The four nodes run on one Docker host. They help test process failures, but they are not independent machine or disk failure domains. PostgreSQL and the gateway are single points of failure.
+
+See the [architecture overview](docs/architecture/overview.md) and [decision records](docs/decisions/) for design details and trade-offs.
+
+## Quick start
+
+Requirements: Go 1.25 or newer, Docker Desktop, and Docker Compose.
 
 ```sh
+git clone https://github.com/ianmason-dev/aegis.git
+cd aegis
+docker compose -f deploy/docker-compose.yml up --build -d
+```
+
+The gateway binds to `127.0.0.1:8080`.
+
+```sh
+# Create a bucket
 curl -i -X PUT http://127.0.0.1:8080/demo
-printf 'hello aegis' | curl -i -X PUT --data-binary @- http://127.0.0.1:8080/demo/hello.txt
+
+# Upload and download an object
+printf 'hello aegis\n' | curl -i -X PUT --data-binary @- \
+  http://127.0.0.1:8080/demo/hello.txt
 curl -i http://127.0.0.1:8080/demo/hello.txt
+
+# List and delete
 curl -i 'http://127.0.0.1:8080/demo?list-type=2'
 curl -i -X DELETE http://127.0.0.1:8080/demo/hello.txt
+curl -i -X DELETE http://127.0.0.1:8080/demo
 ```
 
-Unit tests that do not need Docker:
+Stop the services with `docker compose -f deploy/docker-compose.yml down`. Named volumes remain, so local data is preserved.
+
+## Supported API subset
+
+| Operation | Request | Notes |
+| --- | --- | --- |
+| Create bucket | `PUT /{bucket}` | Local bucket-name validation |
+| List buckets | `GET /` | XML response |
+| List objects | `GET /{bucket}?list-type=2` | Basic ListObjectsV2 response; no pagination yet |
+| Upload object | `PUT /{bucket}/{key}` | 64 MiB limit; staged metadata commit |
+| Read object | `GET /{bucket}/{key}` | Verifies chunk and whole-object digests |
+| Check object | `HEAD /{bucket}/{key}` | Metadata and ETag |
+| Delete object | `DELETE /{bucket}/{key}` | Physical chunk cleanup is delayed |
+| Delete bucket | `DELETE /{bucket}` | Fails while objects remain |
+
+The API does not implement AWS Signature Version 4. It is not suitable for network exposure. Multipart uploads, range reads, versioning, ACLs, encryption, and full S3 compatibility are not implemented.
+
+## Development checks
+
+Unit tests run without Docker:
 
 ```sh
-go test ./...
+go test -race ./...
+go vet ./...
 ```
 
-With the Compose stack running, run the end-to-end HTTP checks:
+With the Compose stack running, exercise round trips, deduplication, concurrent overwrites, replica failover, repair, garbage collection, and failed-upload visibility:
 
 ```sh
 python3 tests/integration/smoke.py
 ```
 
-## Limitations
+Compare chunking and small-edit reuse with the deterministic Go benchmark:
 
-This is a local single-gateway, single-database system with four storage-node processes. Writes require the three rendezvous-selected healthy nodes to acknowledge each chunk. Reads can fall back to another verified replica. Replication factor is fixed at three for the local deployment. The gateway records node health and runs a durable repair-task loop that refills missing replicas onto healthy nodes. The four nodes share one host and are not independent failure domains. Object versioning, range reads, multipart upload, and SigV4 authentication are also not implemented. The fixed development database password is only for local Compose. Do not expose this service to a network.
+```sh
+go test ./benchmarks/chunking -run '^$' -bench . -benchmem -count 5
+```
 
-CI runs Go formatting, race-enabled unit tests, `go vet`, and the local multi-node integration/failure checks.
+No benchmark results are claimed yet. See [benchmark methodology](benchmarks/README.md).
+
+## Current limitations
+
+- Four Compose nodes share one host and one Docker daemon.
+- The target replication factor is fixed at three; placement changes and automatic removal of extra replicas are not implemented.
+- Repair and corruption recovery need fresh verification and broader failure tests.
+- The gateway and PostgreSQL are single points of failure.
+- The local database password is for development only; there is no request authentication, TLS, encryption at rest, or secret management.
+- A successful replica write is not a proof of long-term durability.
+- Local multi-process tests do not demonstrate independent-machine resilience or internet-scale performance.
+
+The running implementation checklist is in [docs/implementation-checklist.md](docs/implementation-checklist.md).
