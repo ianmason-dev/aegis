@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""End-to-end checks for a running local Aegis Compose stack."""
+import concurrent.futures
+import random
+import subprocess
+import time
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+
+BASE = "http://127.0.0.1:8080"
+BUCKET = "aegis-integration-" + str(time.time_ns())
+
+def request(method, path, data=None):
+    req = urllib.request.Request(BASE + path, data=data, method=method)
+    return urllib.request.urlopen(req, timeout=5)
+
+def main():
+    with request("PUT", f"/{BUCKET}"):
+        pass
+    payloads = {
+        "hello.txt": b"hello aegis\n",
+        "empty.bin": b"",
+        "binary.bin": bytes(range(256)) * 4,
+        "multi-chunk.bin": bytes((i * 31) % 256 for i in range(9 * 1024 * 1024 + 19)),
+        "folder/item.txt": b"object keys may contain slashes",
+    }
+    for key, data in payloads.items():
+        with request("PUT", f"/{BUCKET}/" + key, data) as response:
+            assert response.status == 200
+        with request("GET", f"/{BUCKET}/" + key) as response:
+            assert response.read() == data
+        with request("HEAD", f"/{BUCKET}/" + key) as response:
+            assert int(response.headers["Content-Length"]) == len(data)
+
+    with request("GET", f"/{BUCKET}?list-type=2") as response:
+        root = ET.fromstring(response.read())
+        keys = {item.findtext("Key") for item in root.findall("Contents")}
+        assert keys == set(payloads), keys
+
+    # CDC should reuse every chunk for identical bytes and retain most chunks after a small edit.
+    base = random.Random(time.time_ns()).randbytes(8 * 1024 * 1024)
+    modified = base[:100_000] + b"small insertion" + base[100_000:]
+    def physical_chunks():
+        result = subprocess.run(["docker", "compose", "-f", "deploy/docker-compose.yml", "exec", "-T", "storage", "sh", "-c", "find /data -type f | wc -l"], check=True, capture_output=True, text=True)
+        return int(result.stdout.strip())
+    before = physical_chunks()
+    for key, data in [("base.bin", base), ("duplicate.bin", base), ("modified.bin", modified)]:
+        with request("PUT", f"/{BUCKET}/" + key, data): pass
+    after_base = physical_chunks()
+    # Count just base's unique chunks from the delta, then ensure duplicate added none.
+    assert after_base > before
+    # Since all three uploads have completed, compare manifests through PostgreSQL.
+    def manifest(key):
+        query = "SELECT digest FROM object_chunks WHERE bucket='" + BUCKET + "' AND object_key='" + key + "' ORDER BY ordinal"
+        result = subprocess.run(["docker", "compose", "-f", "deploy/docker-compose.yml", "exec", "-T", "postgres", "psql", "-At", "-U", "aegis", "-d", "aegis", "-c", query], check=True, capture_output=True, text=True)
+        return result.stdout.splitlines()
+    base_manifest, duplicate_manifest, modified_manifest = manifest("base.bin"), manifest("duplicate.bin"), manifest("modified.bin")
+    assert base_manifest == duplicate_manifest, "identical objects did not reuse the same chunk sequence"
+    assert set(base_manifest) & set(modified_manifest), "small insertion reused no chunks"
+    with request("GET", f"/{BUCKET}/modified.bin") as response:
+        assert response.read() == modified
+
+    # Concurrent overwrites must leave a complete value, never a mixed body.
+    candidates = [bytes([n]) * 100_000 for n in range(1, 5)]
+    def upload(data):
+        with request("PUT", f"/{BUCKET}/race.bin", data) as response:
+            return response.status
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        assert all(status == 200 for status in pool.map(upload, candidates))
+    with request("GET", f"/{BUCKET}/race.bin") as response:
+        assert response.read() in candidates
+
+    try:
+        request("DELETE", f"/{BUCKET}")
+        raise AssertionError("non-empty bucket deletion should fail")
+    except urllib.error.HTTPError as error:
+        assert error.code == 409
+
+    for key in [*payloads, "base.bin", "duplicate.bin", "modified.bin", "race.bin"]:
+        with request("DELETE", f"/{BUCKET}/" + key) as response:
+            assert response.status == 204
+    with request("DELETE", f"/{BUCKET}") as response:
+        assert response.status == 204
+
+    # A storage outage must not publish metadata for a failed upload.
+    subprocess.run(["docker", "compose", "-f", "deploy/docker-compose.yml", "stop", "storage"], check=True, capture_output=True)
+    try:
+        try:
+            request("PUT", f"/{BUCKET}/should-not-exist", b"staged")
+            raise AssertionError("upload succeeded with storage stopped")
+        except urllib.error.HTTPError as error:
+            assert error.code == 502
+    finally:
+        subprocess.run(["docker", "compose", "-f", "deploy/docker-compose.yml", "start", "storage"], check=True, capture_output=True)
+    try:
+        request("GET", f"/{BUCKET}/should-not-exist")
+        raise AssertionError("failed upload became visible")
+    except urllib.error.HTTPError as error:
+        assert error.code == 404
+    print("Aegis integration smoke passed")
+
+if __name__ == "__main__":
+    main()

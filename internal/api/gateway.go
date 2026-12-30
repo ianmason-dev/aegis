@@ -1,0 +1,372 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/ian/aegis/internal/chunker"
+	_ "github.com/jackc/pgx/v5/stdlib"
+)
+
+const maxObject = 64 << 20
+
+var errStorageUnavailable = errors.New("storage node unavailable")
+var errObjectTooLarge = errors.New("object exceeds 64 MiB limit")
+
+var bucketPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
+
+type Gateway struct {
+	DB       *sql.DB
+	NodeURL  string
+	Client   *http.Client
+	Chunking string
+}
+
+func New(db *sql.DB, nodeURL, mode string) *Gateway {
+	return &Gateway{DB: db, NodeURL: strings.TrimRight(nodeURL, "/"), Client: &http.Client{Timeout: 15 * time.Second}, Chunking: mode}
+}
+func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/healthz" {
+		if g.DB.PingContext(r.Context()) != nil {
+			http.Error(w, "metadata unavailable", 503)
+			return
+		}
+		w.WriteHeader(200)
+		return
+	}
+	bucket, key, ok := splitPath(r.URL.EscapedPath())
+	if !ok {
+		if r.URL.Path == "/" && r.Method == http.MethodGet {
+			g.listBuckets(w, r)
+			return
+		}
+		http.Error(w, "expected /bucket or /bucket/key", 400)
+		return
+	}
+	if key == "" {
+		g.bucket(w, r, bucket)
+		return
+	}
+	g.object(w, r, bucket, key)
+}
+func splitPath(p string) (string, string, bool) {
+	p = strings.TrimPrefix(p, "/")
+	if p == "" {
+		return "", "", false
+	}
+	a, b, has := strings.Cut(p, "/")
+	bucket, e := url.PathUnescape(a)
+	if e != nil {
+		return "", "", false
+	}
+	key := ""
+	if has {
+		key, e = url.PathUnescape(b)
+		if e != nil {
+			return "", "", false
+		}
+	}
+	return bucket, key, true
+}
+func (g *Gateway) bucket(w http.ResponseWriter, r *http.Request, b string) {
+	if !bucketPattern.MatchString(b) {
+		http.Error(w, "invalid bucket name", 400)
+		return
+	}
+	switch r.Method {
+	case http.MethodPut:
+		_, err := g.DB.ExecContext(r.Context(), `INSERT INTO buckets(name) VALUES($1) ON CONFLICT DO NOTHING`, b)
+		if err != nil {
+			http.Error(w, "metadata unavailable", 503)
+			return
+		}
+		w.WriteHeader(200)
+	case http.MethodGet:
+		if r.URL.Query().Get("list-type") != "2" {
+			http.Error(w, "only ListObjectsV2 is supported", 400)
+			return
+		}
+		g.listObjects(w, r, b)
+	case http.MethodDelete:
+		res, err := g.DB.ExecContext(r.Context(), `DELETE FROM buckets WHERE name=$1 AND NOT EXISTS(SELECT 1 FROM objects WHERE bucket=$1)`, b)
+		if err != nil {
+			http.Error(w, "metadata unavailable", 503)
+			return
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			http.Error(w, "bucket missing or not empty", 409)
+			return
+		}
+		w.WriteHeader(204)
+	default:
+		w.Header().Set("Allow", "PUT, GET, DELETE")
+		http.Error(w, "method not allowed", 405)
+	}
+}
+func (g *Gateway) object(w http.ResponseWriter, r *http.Request, b, k string) {
+	if !bucketPattern.MatchString(b) || strings.Contains(k, "\x00") {
+		http.Error(w, "invalid bucket or key", 400)
+		return
+	}
+	switch r.Method {
+	case http.MethodPut:
+		etag, total, chunks, err := g.storeBody(r.Context(), r.Body)
+		if err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, errStorageUnavailable) {
+				status = http.StatusBadGateway
+			}
+			if errors.Is(err, errObjectTooLarge) {
+				status = http.StatusRequestEntityTooLarge
+			}
+			http.Error(w, err.Error(), status)
+			return
+		}
+		if err := g.commit(r.Context(), b, k, etag, total, chunks); err != nil {
+			http.Error(w, "metadata commit failed", 503)
+			return
+		}
+		w.Header().Set("ETag", `"`+etag+`"`)
+		w.WriteHeader(200)
+	case http.MethodGet, http.MethodHead:
+		var etag string
+		var size int64
+		err := g.DB.QueryRowContext(r.Context(), `SELECT digest,size FROM objects WHERE bucket=$1 AND object_key=$2`, b, k).Scan(&etag, &size)
+		if errors.Is(err, sql.ErrNoRows) {
+			http.NotFound(w, r)
+			return
+		}
+		if err != nil {
+			http.Error(w, "metadata unavailable", 503)
+			return
+		}
+		w.Header().Set("ETag", `"`+etag+`"`)
+		w.Header().Set("Content-Length", fmt.Sprint(size))
+		if r.Method == http.MethodHead {
+			w.WriteHeader(200)
+			return
+		}
+		body, err := g.readObject(r.Context(), b, k, etag, size)
+		if err != nil {
+			http.Error(w, "stored object unavailable or corrupt", 502)
+			return
+		}
+		_, _ = w.Write(body)
+	case http.MethodDelete:
+		res, err := g.DB.ExecContext(r.Context(), `DELETE FROM objects WHERE bucket=$1 AND object_key=$2`, b, k)
+		if err != nil {
+			http.Error(w, "metadata unavailable", 503)
+			return
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		w.WriteHeader(204)
+	default:
+		w.Header().Set("Allow", "PUT, GET, HEAD, DELETE")
+		http.Error(w, "method not allowed", 405)
+	}
+}
+
+type manifestChunk struct {
+	digest string
+	size   int64
+}
+
+func (g *Gateway) storeBody(ctx context.Context, body io.Reader) (string, int64, []manifestChunk, error) {
+	limited := io.LimitReader(body, maxObject+1)
+	c, err := chunker.New(limited, g.Chunking)
+	if err != nil {
+		return "", 0, nil, err
+	}
+	whole := sha256.New()
+	var total int64
+	var chunks []manifestChunk
+	for {
+		part, nextErr := c.Next()
+		if nextErr == io.EOF {
+			break
+		}
+		if nextErr != nil {
+			return "", 0, nil, nextErr
+		}
+		data := part.Data
+		if total+int64(len(data)) > maxObject {
+			return "", 0, nil, errObjectTooLarge
+		}
+		_, _ = whole.Write(data)
+		total += int64(len(data))
+		sum := sha256.Sum256(data)
+		digest := hex.EncodeToString(sum[:])
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPut, g.NodeURL+"/chunks/"+digest, bytes.NewReader(data))
+		if reqErr != nil {
+			return "", 0, nil, reqErr
+		}
+		resp, reqErr := g.Client.Do(req)
+		if reqErr != nil {
+			return "", 0, nil, fmt.Errorf("%w: %v", errStorageUnavailable, reqErr)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			return "", 0, nil, fmt.Errorf("%w: rejected chunk", errStorageUnavailable)
+		}
+		chunks = append(chunks, manifestChunk{digest: digest, size: int64(len(data))})
+	}
+	return hex.EncodeToString(whole.Sum(nil)), total, chunks, nil
+}
+
+func (g *Gateway) commit(ctx context.Context, b, k, etag string, size int64, manifest []manifestChunk) error {
+	tx, err := g.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, `INSERT INTO objects(bucket,object_key,digest,size) VALUES($1,$2,$3,$4) ON CONFLICT(bucket,object_key) DO UPDATE SET digest=EXCLUDED.digest,size=EXCLUDED.size,updated_at=now()`, b, k, etag, size); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM object_chunks WHERE bucket=$1 AND object_key=$2`, b, k); err != nil {
+		return err
+	}
+	for i, chunk := range manifest {
+		res, execErr := tx.ExecContext(ctx, `INSERT INTO chunks(digest,size) VALUES($1,$2) ON CONFLICT(digest) DO UPDATE SET size=chunks.size WHERE chunks.size=EXCLUDED.size`, chunk.digest, chunk.size)
+		if execErr != nil {
+			return execErr
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return errors.New("digest is already registered with a different size")
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO object_chunks(bucket,object_key,ordinal,digest,chunk_size) VALUES($1,$2,$3,$4,$5)`, b, k, i, chunk.digest, chunk.size); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (g *Gateway) readObject(ctx context.Context, b, k, etag string, size int64) ([]byte, error) {
+	rows, err := g.DB.QueryContext(ctx, `SELECT digest,chunk_size FROM object_chunks WHERE bucket=$1 AND object_key=$2 ORDER BY ordinal`, b, k)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	data := make([]byte, 0, size)
+	whole := sha256.New()
+	for rows.Next() {
+		var digest string
+		var chunkLen int64
+		if err := rows.Scan(&digest, &chunkLen); err != nil {
+			return nil, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, g.NodeURL+"/chunks/"+digest, nil)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := g.Client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		chunk, readErr := io.ReadAll(io.LimitReader(resp.Body, chunker.MaxSize+1))
+		resp.Body.Close()
+		if readErr != nil {
+			return nil, readErr
+		}
+		if resp.StatusCode != 200 {
+			return nil, fmt.Errorf("storage node status %d", resp.StatusCode)
+		}
+		sum := sha256.Sum256(chunk)
+		if hex.EncodeToString(sum[:]) != digest || int64(len(chunk)) != chunkLen {
+			return nil, errors.New("chunk digest or length mismatch")
+		}
+		_, _ = whole.Write(chunk)
+		data = append(data, chunk...)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if int64(len(data)) != size || hex.EncodeToString(whole.Sum(nil)) != etag {
+		return nil, errors.New("object manifest integrity check failed")
+	}
+	return data, nil
+}
+
+type bucketXML struct {
+	XMLName xml.Name      `xml:"ListAllMyBucketsResult"`
+	Buckets []bucketEntry `xml:"Buckets>Bucket"`
+}
+type bucketEntry struct {
+	Name    string `xml:"Name"`
+	Created string `xml:"CreationDate"`
+}
+
+func (g *Gateway) listBuckets(w http.ResponseWriter, r *http.Request) {
+	rows, err := g.DB.QueryContext(r.Context(), `SELECT name,created_at FROM buckets ORDER BY name`)
+	if err != nil {
+		http.Error(w, "metadata unavailable", 503)
+		return
+	}
+	defer rows.Close()
+	out := bucketXML{}
+	for rows.Next() {
+		var b bucketEntry
+		var t time.Time
+		if err = rows.Scan(&b.Name, &t); err != nil {
+			http.Error(w, "metadata unavailable", 503)
+			return
+		}
+		b.Created = t.UTC().Format(time.RFC3339)
+		out.Buckets = append(out.Buckets, b)
+	}
+	w.Header().Set("Content-Type", "application/xml")
+	_ = xml.NewEncoder(w).Encode(out)
+}
+
+type listXML struct {
+	XMLName  xml.Name      `xml:"ListBucketResult"`
+	Name     string        `xml:"Name"`
+	KeyCount int           `xml:"KeyCount"`
+	Contents []objectEntry `xml:"Contents"`
+}
+type objectEntry struct {
+	Key      string `xml:"Key"`
+	ETag     string `xml:"ETag"`
+	Size     int64  `xml:"Size"`
+	Modified string `xml:"LastModified"`
+}
+
+func (g *Gateway) listObjects(w http.ResponseWriter, r *http.Request, b string) {
+	rows, err := g.DB.QueryContext(r.Context(), `SELECT object_key,digest,size,updated_at FROM objects WHERE bucket=$1 ORDER BY object_key`, b)
+	if err != nil {
+		http.Error(w, "metadata unavailable", 503)
+		return
+	}
+	defer rows.Close()
+	out := listXML{Name: b}
+	for rows.Next() {
+		var o objectEntry
+		var t time.Time
+		if err = rows.Scan(&o.Key, &o.ETag, &o.Size, &t); err != nil {
+			http.Error(w, "metadata unavailable", 503)
+			return
+		}
+		o.ETag = `"` + o.ETag + `"`
+		o.Modified = t.UTC().Format(time.RFC3339)
+		out.Contents = append(out.Contents, o)
+	}
+	out.KeyCount = len(out.Contents)
+	w.Header().Set("Content-Type", "application/xml")
+	_ = xml.NewEncoder(w).Encode(out)
+}

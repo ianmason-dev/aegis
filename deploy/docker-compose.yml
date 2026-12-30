@@ -1,0 +1,42 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: aegis
+      POSTGRES_USER: aegis
+      POSTGRES_PASSWORD: aegis-local-only
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aegis -d aegis"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+  storage:
+    build:
+      context: ..
+      dockerfile: deploy/storage.Dockerfile
+    environment:
+      AEGIS_DATA_DIR: /data
+    volumes:
+      - storage-data:/data
+  gateway:
+    build:
+      context: ..
+      dockerfile: deploy/gateway.Dockerfile
+    environment:
+      AEGIS_DATABASE_URL: postgres://aegis:aegis-local-only@postgres:5432/aegis?sslmode=disable
+      AEGIS_STORAGE_URL: http://storage:8081
+      AEGIS_CHUNKING: fastcdc
+      AEGIS_MIGRATION_DIR: /app/migrations
+      AEGIS_LISTEN: :8080
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      storage:
+        condition: service_started
+volumes:
+  postgres-data:
+  storage-data:
