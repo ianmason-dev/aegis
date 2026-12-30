@@ -43,7 +43,7 @@ def main():
     modified = base[:100_000] + b"small insertion" + base[100_000:]
     def physical_chunks():
         total = 0
-        for node in ("storage-1", "storage-2", "storage-3"):
+        for node in ("storage-1", "storage-2", "storage-3", "storage-4"):
             result = subprocess.run(["docker", "compose", "-f", "deploy/docker-compose.yml", "exec", "-T", node, "sh", "-c", "find /data -type f | wc -l"], check=True, capture_output=True, text=True)
             total += int(result.stdout.strip())
         return total
@@ -102,20 +102,37 @@ def main():
     result = subprocess.run(["docker", "compose", "-f", "deploy/docker-compose.yml", "exec", "-T", "postgres", "psql", "-At", "-U", "aegis", "-d", "aegis", "-c", "SELECT count(*) FROM chunks WHERE digest IN (" + digest_list + ")"], check=True, capture_output=True, text=True)
     assert int(result.stdout.strip()) == 0, "collector kept unreachable chunks past grace period"
 
-    # One failed node must not break reads when verified replicas remain.
+    # Stop one replica, verify failover, then wait for repair onto the healthy node set.
     with request("PUT", f"/{BUCKET}"): pass
     failover_data = b"replica failover" * 1000
     with request("PUT", f"/{BUCKET}/failover.bin", failover_data): pass
-    subprocess.run(["docker", "compose", "-f", "deploy/docker-compose.yml", "stop", "storage-1"], check=True, capture_output=True)
-    try:
-        with request("GET", f"/{BUCKET}/failover.bin") as response:
-            assert response.read() == failover_data
-    finally:
-        subprocess.run(["docker", "compose", "-f", "deploy/docker-compose.yml", "start", "storage-1"], check=True, capture_output=True)
+    digest = manifest("failover.bin")[0]
+    def replica_nodes():
+        query = "SELECT node_id FROM chunk_replicas WHERE digest='" + digest + "' ORDER BY node_id"
+        result = subprocess.run(["docker", "compose", "-f", "deploy/docker-compose.yml", "exec", "-T", "postgres", "psql", "-At", "-U", "aegis", "-d", "aegis", "-c", query], check=True, capture_output=True, text=True)
+        return result.stdout.splitlines()
+    dead_node = replica_nodes()[0]
+    service = dead_node.split("//", 1)[1].split(":", 1)[0]
+    subprocess.run(["docker", "compose", "-f", "deploy/docker-compose.yml", "stop", service], check=True, capture_output=True)
+    with request("GET", f"/{BUCKET}/failover.bin") as response:
+        assert response.read() == failover_data
+    # The controller should fill the replica on the fourth node after health detection.
+    required = {"http://storage-1:8081", "http://storage-2:8081", "http://storage-3:8081", "http://storage-4:8081"} - {dead_node}
+    repaired = False
+    for _ in range(60):
+        if required.issubset(set(replica_nodes())):
+            repaired = True
+            break
+        time.sleep(0.5)
+    assert repaired, "repair controller did not restore the healthy replication set"
+    # Uploads still work with one node down because three healthy nodes remain.
+    with request("PUT", f"/{BUCKET}/while-degraded.bin", b"still available"): pass
+    subprocess.run(["docker", "compose", "-f", "deploy/docker-compose.yml", "start", service], check=True, capture_output=True)
     with request("DELETE", f"/{BUCKET}/failover.bin"): pass
+    with request("DELETE", f"/{BUCKET}/while-degraded.bin"): pass
 
     # A full storage outage must not publish metadata for a failed upload.
-    subprocess.run(["docker", "compose", "-f", "deploy/docker-compose.yml", "stop", "storage-1", "storage-2", "storage-3"], check=True, capture_output=True)
+    subprocess.run(["docker", "compose", "-f", "deploy/docker-compose.yml", "stop", "storage-1", "storage-2", "storage-3", "storage-4"], check=True, capture_output=True)
     try:
         try:
             request("PUT", f"/{BUCKET}/should-not-exist", b"staged")
@@ -123,7 +140,7 @@ def main():
         except urllib.error.HTTPError as error:
             assert error.code == 502
     finally:
-        subprocess.run(["docker", "compose", "-f", "deploy/docker-compose.yml", "start", "storage-1", "storage-2", "storage-3"], check=True, capture_output=True)
+        subprocess.run(["docker", "compose", "-f", "deploy/docker-compose.yml", "start", "storage-1", "storage-2", "storage-3", "storage-4"], check=True, capture_output=True)
     try:
         request("GET", f"/{BUCKET}/should-not-exist")
         raise AssertionError("failed upload became visible")

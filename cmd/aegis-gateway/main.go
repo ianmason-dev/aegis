@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,7 +26,7 @@ func main() {
 	if err := db.Ping(); err != nil {
 		log.Fatalf("connect to metadata database: %v", err)
 	}
-	for _, name := range []string{"001_init.sql", "002_manifest_chunk_sizes.sql", "003_upload_sessions.sql", "004_chunk_replicas.sql"} {
+	for _, name := range []string{"001_init.sql", "002_manifest_chunk_sizes.sql", "003_upload_sessions.sql", "004_chunk_replicas.sql", "005_nodes_and_repairs.sql"} {
 		migration, err := os.ReadFile(env("AEGIS_MIGRATION_DIR", "migrations") + "/" + name)
 		if err != nil {
 			log.Fatal(err)
@@ -35,9 +36,10 @@ func main() {
 		}
 	}
 	addr := env("AEGIS_LISTEN", ":8080")
-	gateway := api.New(db, strings.Split(env("AEGIS_STORAGE_URLS", "http://localhost:8081"), ","), env("AEGIS_CHUNKING", "fastcdc"))
+	gateway := api.New(db, strings.Split(env("AEGIS_STORAGE_URLS", "http://localhost:8081"), ","), env("AEGIS_CHUNKING", "fastcdc"), intEnv("AEGIS_REPLICATION_FACTOR", 3))
 	ctx := context.Background()
 	go gateway.RunGarbageCollector(ctx, 30*time.Second)
+	go gateway.RunRepairController(ctx, 10*time.Second)
 	log.Printf("Aegis gateway listening on %s", addr)
 	log.Fatal(http.ListenAndServe(addr, gateway))
 }
@@ -46,4 +48,12 @@ func env(k, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func intEnv(k string, fallback int) int {
+	v, err := strconv.Atoi(os.Getenv(k))
+	if err != nil || v < 1 {
+		return fallback
+	}
+	return v
 }

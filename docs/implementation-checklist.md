@@ -39,7 +39,10 @@
 
 - [x] Three local storage-node processes with verified replica metadata.
 - [x] Synchronous all-node replication and alternate-replica reads.
-- [ ] Deterministic configurable placement and node health states.
-- [ ] Health states, durable repair, and replacement-node recovery tests.
+- [x] Deterministic rendezvous placement for a fixed replication factor of three.
+- [x] Persist node health and durable repair tasks; refill under-replicated chunks onto healthy nodes.
+- [ ] Add suspect-state hysteresis, bounded repair retries, and complete replacement-node failure tests.
+- [x] Health checks and durable re-replication task loop.
+- [ ] Test repair retries and restoration of a recovered node.
 - [ ] Broader S3 compatibility and optional SigV4.
 - [ ] Metrics, reproducible benchmarks, and portfolio documentation.

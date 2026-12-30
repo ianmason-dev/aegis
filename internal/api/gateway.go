@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/ian/aegis/internal/chunker"
+	"github.com/ian/aegis/internal/placement"
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
@@ -29,20 +30,24 @@ var errObjectTooLarge = errors.New("object exceeds 64 MiB limit")
 var bucketPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
 
 type Gateway struct {
-	DB       *sql.DB
-	NodeURLs []string
-	Client   *http.Client
-	Chunking string
+	DB                *sql.DB
+	NodeURLs          []string
+	Client            *http.Client
+	Chunking          string
+	ReplicationFactor int
 }
 
-func New(db *sql.DB, nodeURLs []string, mode string) *Gateway {
+func New(db *sql.DB, nodeURLs []string, mode string, replicationFactor int) *Gateway {
 	clean := make([]string, 0, len(nodeURLs))
 	for _, node := range nodeURLs {
 		if node = strings.TrimRight(strings.TrimSpace(node), "/"); node != "" {
 			clean = append(clean, node)
 		}
 	}
-	return &Gateway{DB: db, NodeURLs: clean, Client: &http.Client{Timeout: 15 * time.Second}, Chunking: mode}
+	if replicationFactor < 1 {
+		replicationFactor = 1
+	}
+	return &Gateway{DB: db, NodeURLs: clean, Client: &http.Client{Timeout: 15 * time.Second}, Chunking: mode, ReplicationFactor: replicationFactor}
 }
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/healthz" {
@@ -211,6 +216,13 @@ func (g *Gateway) storeBody(ctx context.Context, sessionID string, body io.Reade
 	if len(g.NodeURLs) == 0 {
 		return "", 0, nil, fmt.Errorf("%w: no storage nodes configured", errStorageUnavailable)
 	}
+	healthy, err := g.healthyNodeURLs(ctx)
+	if err != nil {
+		return "", 0, nil, err
+	}
+	if len(healthy) < g.ReplicationFactor {
+		return "", 0, nil, fmt.Errorf("%w: need %d healthy nodes, have %d", errStorageUnavailable, g.ReplicationFactor, len(healthy))
+	}
 	limited := io.LimitReader(body, maxObject+1)
 	c, err := chunker.New(limited, g.Chunking)
 	if err != nil {
@@ -239,7 +251,7 @@ func (g *Gateway) storeBody(ctx context.Context, sessionID string, body io.Reade
 		if err := g.stageChunk(ctx, sessionID, ordinal, digest, int64(len(data))); err != nil {
 			return "", 0, nil, err
 		}
-		for _, nodeURL := range g.NodeURLs {
+		for _, nodeURL := range placement.Select(digest, healthy, g.ReplicationFactor) {
 			req, reqErr := http.NewRequestWithContext(ctx, http.MethodPut, nodeURL+"/chunks/"+digest, bytes.NewReader(data))
 			if reqErr != nil {
 				return "", 0, nil, reqErr
@@ -418,11 +430,13 @@ func (g *Gateway) readChunk(ctx context.Context, digest string, expected int64) 
 		}
 		if resp.StatusCode != http.StatusOK {
 			lastErr = fmt.Errorf("node %s status %d", nodeURL, resp.StatusCode)
+			_ = g.markReplicaBad(ctx, digest, nodeURL, lastErr.Error())
 			continue
 		}
 		sum := sha256.Sum256(data)
 		if hex.EncodeToString(sum[:]) != digest || int64(len(data)) != expected {
 			lastErr = errors.New("replica digest or length mismatch")
+			_ = g.markReplicaBad(ctx, digest, nodeURL, lastErr.Error())
 			continue
 		}
 		return data, nil
@@ -440,6 +454,15 @@ type bucketXML struct {
 type bucketEntry struct {
 	Name    string `xml:"Name"`
 	Created string `xml:"CreationDate"`
+}
+
+func (g *Gateway) markReplicaBad(ctx context.Context, digest, node, reason string) error {
+	_, err := g.DB.ExecContext(ctx, `DELETE FROM chunk_replicas WHERE digest=$1 AND node_id=$2`, digest, node)
+	if err != nil {
+		return err
+	}
+	_, err = g.DB.ExecContext(ctx, `INSERT INTO repair_tasks(digest,state,attempts,last_error,updated_at) VALUES($1,'pending',0,$2,now()) ON CONFLICT(digest) DO UPDATE SET state='pending',last_error=EXCLUDED.last_error,updated_at=now()`, digest, reason)
+	return err
 }
 
 func (g *Gateway) listBuckets(w http.ResponseWriter, r *http.Request) {

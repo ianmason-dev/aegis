@@ -36,13 +36,22 @@ services:
       AEGIS_DATA_DIR: /data
     volumes:
       - storage-3-data:/data
+  storage-4:
+    build:
+      context: ..
+      dockerfile: deploy/storage.Dockerfile
+    environment:
+      AEGIS_DATA_DIR: /data
+    volumes:
+      - storage-4-data:/data
   gateway:
     build:
       context: ..
       dockerfile: deploy/gateway.Dockerfile
     environment:
       AEGIS_DATABASE_URL: postgres://aegis:aegis-local-only@postgres:5432/aegis?sslmode=disable
-      AEGIS_STORAGE_URLS: http://storage-1:8081,http://storage-2:8081,http://storage-3:8081
+      AEGIS_STORAGE_URLS: http://storage-1:8081,http://storage-2:8081,http://storage-3:8081,http://storage-4:8081
+      AEGIS_REPLICATION_FACTOR: "3"
       AEGIS_CHUNKING: fastcdc
       AEGIS_MIGRATION_DIR: /app/migrations
       AEGIS_LISTEN: :8080
@@ -57,8 +66,11 @@ services:
         condition: service_started
       storage-3:
         condition: service_started
+      storage-4:
+        condition: service_started
 volumes:
   postgres-data:
   storage-1-data:
   storage-2-data:
   storage-3-data:
+  storage-4-data:
