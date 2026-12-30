@@ -13,6 +13,11 @@ const gcGracePeriod = 5 * time.Minute
 // RunGarbageCollector periodically reclaims chunk files only after their metadata
 // has been unreachable for the grace period and no live upload session can use them.
 func (g *Gateway) RunGarbageCollector(ctx context.Context, interval time.Duration) {
+	if n, err := g.collectGarbage(ctx); err != nil {
+		log.Printf("initial aegis gc failed: %v", err)
+	} else if n > 0 {
+		log.Printf("initial aegis gc removed %d unreferenced chunks", n)
+	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {

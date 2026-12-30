@@ -73,6 +73,8 @@ def main():
         assert all(status == 200 for status in pool.map(upload, candidates))
     with request("GET", f"/{BUCKET}/race.bin") as response:
         assert response.read() in candidates
+    # Use this run's random-content manifests so older smoke runs cannot share them.
+    gc_digests = set(manifest("base.bin")) | set(manifest("modified.bin"))
 
     try:
         request("DELETE", f"/{BUCKET}")
@@ -85,6 +87,20 @@ def main():
             assert response.status == 204
     with request("DELETE", f"/{BUCKET}") as response:
         assert response.status == 204
+
+    # Age only this smoke run's now-unreachable chunks, then restart the gateway
+    # so its one-shot startup collector can be checked without waiting five minutes.
+    digest_list = ",".join("'" + digest + "'" for digest in gc_digests)
+    sql = "UPDATE chunks SET unreferenced_at=now()-interval '10 minutes' WHERE digest IN (" + digest_list + ")"
+    subprocess.run(["docker", "compose", "-f", "deploy/docker-compose.yml", "exec", "-T", "postgres", "psql", "-U", "aegis", "-d", "aegis", "-c", sql], check=True, capture_output=True)
+    subprocess.run(["docker", "compose", "-f", "deploy/docker-compose.yml", "restart", "gateway"], check=True, capture_output=True)
+    for _ in range(40):
+        try:
+            with request("GET", "/healthz"): break
+        except Exception:
+            time.sleep(0.25)
+    result = subprocess.run(["docker", "compose", "-f", "deploy/docker-compose.yml", "exec", "-T", "postgres", "psql", "-At", "-U", "aegis", "-d", "aegis", "-c", "SELECT count(*) FROM chunks WHERE digest IN (" + digest_list + ")"], check=True, capture_output=True, text=True)
+    assert int(result.stdout.strip()) == 0, "collector kept unreachable chunks past grace period"
 
     # One failed node must not break reads when verified replicas remain.
     with request("PUT", f"/{BUCKET}"): pass
