@@ -10,7 +10,7 @@ S3 is an HTTP API and object model, not a requirement to use Amazon's storage in
 
 Use Go for the gateway and storage-node processes, PostgreSQL for metadata, and ordinary files for chunk bytes. Run PostgreSQL and the nodes with Docker Compose for repeatable local development. Do not add gRPC, a monitoring stack, a dashboard, authentication, or multi-gateway coordination until the first object can be stored and read correctly.
 
-The first vertical slice should support bucket creation, PUT, GET, list, and DELETE through a small documented HTTP API. Use one storage-node process; the first version began with fixed-size chunks, then the implementation advanced to FastCDC after its round-trip path passed. Keep the API handlers and chunk/storage logic in Go packages that can be tested without Docker; use PostgreSQL integration tests for transaction behavior. Then replace fixed-size chunk boundaries with FastCDC and add deduplication in the next milestone.
+The first vertical slice supported bucket creation, PUT, GET, list, and DELETE through a small documented HTTP API and one node. That path passed round-trip checks before FastCDC, four local nodes, and fixed replication factor three were added. API handlers and chunk/storage logic remain testable without Docker; PostgreSQL behavior is exercised through the integration harness.
 
 This plan favors a real end-to-end result over implementing all of S3 or distributed repair before we have a correct object lifecycle.
 
@@ -71,7 +71,7 @@ Initial failure model: a process can stop, a request can time out, a node can be
 
 The gateway is single-writer for object operations. PostgreSQL is the authority for committed object heads and manifests. After a successful upload response, a subsequent GET through the same gateway sees the committed generation (read-after-write). Concurrent overwrite commits are serialized on the object head. If PostgreSQL is unavailable, operations requiring metadata fail; chunks on disk alone are not enough to serve an object. If one node is down, reads try another verified replica. The current replication factor is fixed at three. Writes fail unless all three selected healthy nodes acknowledge each chunk. A gateway controller records node health and repairs under-replicated chunks onto healthy nodes.
 
-The current all-node policy only calls an upload successful after all configured nodes confirm each chunk and the manifest transaction commits. If one node acknowledges then fails before the commit, the coordinator may not know whether its write completed; retrying the same digest is safe, and unreferenced staged bytes can be garbage-collected. Replication improves availability but does not by itself prove durability. Local Docker Compose tests demonstrate process behavior, not machine-level resilience.
+The current policy only calls an upload successful after three rendezvous-selected healthy nodes confirm each chunk and the manifest transaction commits. If one node acknowledges then fails before the commit, the coordinator may not know whether its write completed; retrying the same digest is safe, and unreferenced staged bytes can be garbage-collected. Replication improves availability but does not by itself prove durability. Local Docker Compose tests demonstrate process behavior, not machine-level resilience.
 
 ## S3 API scope
 
@@ -92,4 +92,4 @@ Initial documented subset: create/list buckets as needed for the demo, PUT Objec
 
 The Compose deployment now includes a gateway, PostgreSQL, and four storage nodes with replication factor three. It uses ordered FastCDC chunks with SHA-256 identity; integration checks cover identical-object chunk reuse and reuse after a small insertion. Docker Desktop and the CLI are installed on this Mac, and the Compose stack has passed live HTTP round trips. Unit tests that do not require Docker run on macOS with Go.
 
-The local three-node slice now passes its current correctness tests. The next milestone is node health and durable repair; topology changes and cross-machine durability remain out of scope until that path is tested.
+The local four-node, three-replica slice now has health checks and a durable repair loop. The next work is stronger repair fault testing, controlled benchmarks, and only then multi-machine failure domains.
