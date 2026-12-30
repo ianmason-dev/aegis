@@ -31,6 +31,9 @@ func (g *Gateway) RunGarbageCollector(ctx context.Context, interval time.Duratio
 }
 
 func (g *Gateway) collectGarbage(ctx context.Context) (int, error) {
+	if len(g.NodeURLs) == 0 {
+		return 0, fmt.Errorf("no storage nodes configured")
+	}
 	tx, err := g.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -62,17 +65,19 @@ func (g *Gateway) collectGarbage(ctx context.Context) (int, error) {
 	rows.Close()
 	removed := 0
 	for _, digest := range digests {
-		req, err := http.NewRequestWithContext(ctx, http.MethodDelete, g.NodeURL+"/chunks/"+digest, nil)
-		if err != nil {
-			return 0, err
-		}
-		resp, err := g.Client.Do(req)
-		if err != nil {
-			return 0, err
-		}
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusNoContent {
-			return 0, fmt.Errorf("storage node rejected chunk deletion with status %d", resp.StatusCode)
+		for _, nodeURL := range g.NodeURLs {
+			req, err := http.NewRequestWithContext(ctx, http.MethodDelete, nodeURL+"/chunks/"+digest, nil)
+			if err != nil {
+				return 0, err
+			}
+			resp, err := g.Client.Do(req)
+			if err != nil {
+				return 0, err
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusNoContent {
+				return 0, fmt.Errorf("storage node rejected chunk deletion with status %d", resp.StatusCode)
+			}
 		}
 		res, err := tx.ExecContext(ctx, `DELETE FROM chunks WHERE digest=$1 AND unreferenced_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM object_chunks WHERE digest=$1) AND NOT EXISTS (SELECT 1 FROM upload_session_chunks u JOIN upload_sessions s ON s.id=u.session_id WHERE u.digest=$1 AND s.expires_at>now())`, digest)
 		if err != nil {

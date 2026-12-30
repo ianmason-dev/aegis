@@ -12,21 +12,37 @@ services:
       retries: 30
     volumes:
       - postgres-data:/var/lib/postgresql/data
-  storage:
+  storage-1:
     build:
       context: ..
       dockerfile: deploy/storage.Dockerfile
     environment:
       AEGIS_DATA_DIR: /data
     volumes:
-      - storage-data:/data
+      - storage-1-data:/data
+  storage-2:
+    build:
+      context: ..
+      dockerfile: deploy/storage.Dockerfile
+    environment:
+      AEGIS_DATA_DIR: /data
+    volumes:
+      - storage-2-data:/data
+  storage-3:
+    build:
+      context: ..
+      dockerfile: deploy/storage.Dockerfile
+    environment:
+      AEGIS_DATA_DIR: /data
+    volumes:
+      - storage-3-data:/data
   gateway:
     build:
       context: ..
       dockerfile: deploy/gateway.Dockerfile
     environment:
       AEGIS_DATABASE_URL: postgres://aegis:aegis-local-only@postgres:5432/aegis?sslmode=disable
-      AEGIS_STORAGE_URL: http://storage:8081
+      AEGIS_STORAGE_URLS: http://storage-1:8081,http://storage-2:8081,http://storage-3:8081
       AEGIS_CHUNKING: fastcdc
       AEGIS_MIGRATION_DIR: /app/migrations
       AEGIS_LISTEN: :8080
@@ -35,8 +51,14 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      storage:
+      storage-1:
+        condition: service_started
+      storage-2:
+        condition: service_started
+      storage-3:
         condition: service_started
 volumes:
   postgres-data:
-  storage-data:
+  storage-1-data:
+  storage-2-data:
+  storage-3-data:

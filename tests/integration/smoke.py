@@ -42,8 +42,11 @@ def main():
     base = random.Random(time.time_ns()).randbytes(8 * 1024 * 1024)
     modified = base[:100_000] + b"small insertion" + base[100_000:]
     def physical_chunks():
-        result = subprocess.run(["docker", "compose", "-f", "deploy/docker-compose.yml", "exec", "-T", "storage", "sh", "-c", "find /data -type f | wc -l"], check=True, capture_output=True, text=True)
-        return int(result.stdout.strip())
+        total = 0
+        for node in ("storage-1", "storage-2", "storage-3"):
+            result = subprocess.run(["docker", "compose", "-f", "deploy/docker-compose.yml", "exec", "-T", node, "sh", "-c", "find /data -type f | wc -l"], check=True, capture_output=True, text=True)
+            total += int(result.stdout.strip())
+        return total
     before = physical_chunks()
     for key, data in [("base.bin", base), ("duplicate.bin", base), ("modified.bin", modified)]:
         with request("PUT", f"/{BUCKET}/" + key, data): pass
@@ -83,9 +86,20 @@ def main():
     with request("DELETE", f"/{BUCKET}") as response:
         assert response.status == 204
 
-    # A storage outage must not publish metadata for a failed upload.
+    # One failed node must not break reads when verified replicas remain.
     with request("PUT", f"/{BUCKET}"): pass
-    subprocess.run(["docker", "compose", "-f", "deploy/docker-compose.yml", "stop", "storage"], check=True, capture_output=True)
+    failover_data = b"replica failover" * 1000
+    with request("PUT", f"/{BUCKET}/failover.bin", failover_data): pass
+    subprocess.run(["docker", "compose", "-f", "deploy/docker-compose.yml", "stop", "storage-1"], check=True, capture_output=True)
+    try:
+        with request("GET", f"/{BUCKET}/failover.bin") as response:
+            assert response.read() == failover_data
+    finally:
+        subprocess.run(["docker", "compose", "-f", "deploy/docker-compose.yml", "start", "storage-1"], check=True, capture_output=True)
+    with request("DELETE", f"/{BUCKET}/failover.bin"): pass
+
+    # A full storage outage must not publish metadata for a failed upload.
+    subprocess.run(["docker", "compose", "-f", "deploy/docker-compose.yml", "stop", "storage-1", "storage-2", "storage-3"], check=True, capture_output=True)
     try:
         try:
             request("PUT", f"/{BUCKET}/should-not-exist", b"staged")
@@ -93,7 +107,7 @@ def main():
         except urllib.error.HTTPError as error:
             assert error.code == 502
     finally:
-        subprocess.run(["docker", "compose", "-f", "deploy/docker-compose.yml", "start", "storage"], check=True, capture_output=True)
+        subprocess.run(["docker", "compose", "-f", "deploy/docker-compose.yml", "start", "storage-1", "storage-2", "storage-3"], check=True, capture_output=True)
     try:
         request("GET", f"/{BUCKET}/should-not-exist")
         raise AssertionError("failed upload became visible")

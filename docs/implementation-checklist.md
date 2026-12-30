@@ -37,8 +37,9 @@
 
 ## Later milestones
 
-- [ ] Multiple nodes and deterministic placement.
-- [ ] Replication and verified replica metadata.
-- [ ] Health states, durable repair, and fault tests.
+- [x] Three local storage-node processes with verified replica metadata.
+- [x] Synchronous all-node replication and alternate-replica reads.
+- [ ] Deterministic configurable placement and node health states.
+- [ ] Health states, durable repair, and replacement-node recovery tests.
 - [ ] Broader S3 compatibility and optional SigV4.
 - [ ] Metrics, reproducible benchmarks, and portfolio documentation.

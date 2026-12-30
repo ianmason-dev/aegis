@@ -23,7 +23,7 @@ This plan favors a real end-to-end result over implementing all of S3 or distrib
 - **Storage node (`cmd/aegis-storage`, `internal/storage`)** stores and returns chunks by digest. It verifies that bytes match the requested digest. Its internal endpoint is not exposed to the host's public network.
 - **Repair controller (`cmd/aegis-controller`, `internal/repair`)**, added after replication, checks node health and restores missing replicas from a verified copy.
 
-The initial deployment has one gateway and one metadata database. Those are single points of failure. Three Docker containers on one laptop are useful for process and failure testing, but they are not three independent machines or failure domains.
+The initial deployment has one gateway and one metadata database. Those are single points of failure. Three Dockerized storage-node processes on one laptop are useful for process and read-failover tests, but they are not three independent machines or failure domains.
 
 ## Data model
 
@@ -61,7 +61,7 @@ Deleting an object removes its head transactionally. Existing chunk data may rem
 
 ## Placement and replication
 
-For one node, placement is trivial. When several nodes are added, use deterministic rendezvous (highest-random-weight) hashing over `(chunk digest, node ID)` to select the configured number of nodes. It is straightforward to implement and test, and adding a node tends to move fewer chunk assignments than modulo placement. Consistent hashing is also viable but adds ring/virtual-node concepts; modulo placement is simplest but reshuffles most assignments when the node count changes.
+The current local slice writes synchronously to every configured storage node and records each verified replica. When configurable replication factors and changing topologies are added, use deterministic rendezvous (highest-random-weight) hashing over `(chunk digest, node ID)` to select the configured number of nodes. It is straightforward to implement and test, and adding a node tends to move fewer chunk assignments than modulo placement. Consistent hashing is also viable but adds ring/virtual-node concepts; modulo placement is simplest but reshuffles most assignments when the node count changes.
 
 Any placement change can cause network traffic, temporary under-replication, duplicate work, and load imbalance. Start with a fixed node set and no automatic rebalancing. Persist the replica locations actually confirmed, not just the nodes the placement function wanted. Use bounded timeouts/retries and idempotent `put(digest, bytes)` operations.
 
@@ -69,9 +69,9 @@ Any placement change can cause network traffic, temporary under-replication, dup
 
 Initial failure model: a process can stop, a request can time out, a node can be unreachable temporarily, bytes can be corrupted, and the gateway or PostgreSQL can be unavailable. The first local version does not claim to tolerate host, disk, or database loss. A timeout means “no response in time,” not proof that a node is permanently dead.
 
-The gateway is single-writer for object operations. PostgreSQL is the authority for committed object heads and manifests. After a successful upload response, a subsequent GET through the same gateway sees the committed generation (read-after-write). Concurrent overwrite commits are serialized on the object head. If PostgreSQL is unavailable, operations requiring metadata fail; chunks on disk alone are not enough to serve an object. If a node is down, reads may use another verified replica once replication exists. Repair is asynchronous and idempotent.
+The gateway is single-writer for object operations. PostgreSQL is the authority for committed object heads and manifests. After a successful upload response, a subsequent GET through the same gateway sees the committed generation (read-after-write). Concurrent overwrite commits are serialized on the object head. If PostgreSQL is unavailable, operations requiring metadata fail; chunks on disk alone are not enough to serve an object. If one node is down, reads try another verified replica. Writes currently fail unless all configured nodes acknowledge each chunk. Automatic repair does not exist yet.
 
-With replication, Aegis should only call an upload successful after its chosen replica policy is met and the manifest transaction commits. If one node acknowledges then fails before the commit, the coordinator may not know whether its write completed; retrying the same digest is safe, and unreferenced staged bytes can be garbage-collected. Replication improves availability but does not by itself prove durability. Local Docker Compose tests demonstrate process behavior, not machine-level resilience.
+The current all-node policy only calls an upload successful after all configured nodes confirm each chunk and the manifest transaction commits. If one node acknowledges then fails before the commit, the coordinator may not know whether its write completed; retrying the same digest is safe, and unreferenced staged bytes can be garbage-collected. Replication improves availability but does not by itself prove durability. Local Docker Compose tests demonstrate process behavior, not machine-level resilience.
 
 ## S3 API scope
 
@@ -90,6 +90,6 @@ Initial documented subset: create/list buckets as needed for the demo, PUT Objec
 
 ## Verification and next milestone
 
-The first runnable Compose deployment now includes a gateway, PostgreSQL, and one storage node. It uses ordered FastCDC chunks with SHA-256 identity; integration checks cover identical-object chunk reuse and reuse after a small insertion. Docker Desktop and the CLI are installed on this Mac, and the Compose stack has passed live HTTP round trips. Unit tests that do not require Docker run on macOS with Go.
+The Compose deployment now includes a gateway, PostgreSQL, and three storage nodes. It uses ordered FastCDC chunks with SHA-256 identity; integration checks cover identical-object chunk reuse and reuse after a small insertion. Docker Desktop and the CLI are installed on this Mac, and the Compose stack has passed live HTTP round trips. Unit tests that do not require Docker run on macOS with Go.
 
-Do not begin the CDC, multi-node, repair, dashboard, or benchmark work until this vertical slice passes its correctness tests.
+The local three-node slice now passes its current correctness tests. The next milestone is node health and durable repair; topology changes and cross-machine durability remain out of scope until that path is tested.

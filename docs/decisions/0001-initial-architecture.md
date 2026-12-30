@@ -12,7 +12,7 @@ Aegis needs a real, explainable object-storage core before distributed repair or
 1. Use Go for the gateway and storage nodes.
 2. Use PostgreSQL as the authority for committed metadata and Docker Compose for local reproducibility.
 3. Store chunk bytes as files on storage nodes and store manifests/replica state in PostgreSQL.
-4. Start with one gateway, one database, and one storage node; these are explicit availability limits.
+4. Start with one gateway and one database; the current local cluster uses three storage-node processes but shares one host failure domain.
 5. Start with 4 MiB fixed-size chunks for correctness, SHA-256 for identity/integrity, then evaluate FastCDC in a later milestone.
 6. Keep an object upload invisible until all required chunk writes are verified and one metadata transaction commits.
 7. Use immutable object generations and an atomic object-head update for overwrite. Use reachability-based delayed garbage collection, not a mutable reference counter as the only safety mechanism.

@@ -30,13 +30,19 @@ var bucketPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
 
 type Gateway struct {
 	DB       *sql.DB
-	NodeURL  string
+	NodeURLs []string
 	Client   *http.Client
 	Chunking string
 }
 
-func New(db *sql.DB, nodeURL, mode string) *Gateway {
-	return &Gateway{DB: db, NodeURL: strings.TrimRight(nodeURL, "/"), Client: &http.Client{Timeout: 15 * time.Second}, Chunking: mode}
+func New(db *sql.DB, nodeURLs []string, mode string) *Gateway {
+	clean := make([]string, 0, len(nodeURLs))
+	for _, node := range nodeURLs {
+		if node = strings.TrimRight(strings.TrimSpace(node), "/"); node != "" {
+			clean = append(clean, node)
+		}
+	}
+	return &Gateway{DB: db, NodeURLs: clean, Client: &http.Client{Timeout: 15 * time.Second}, Chunking: mode}
 }
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/healthz" {
@@ -202,6 +208,9 @@ type manifestChunk struct {
 }
 
 func (g *Gateway) storeBody(ctx context.Context, sessionID string, body io.Reader) (string, int64, []manifestChunk, error) {
+	if len(g.NodeURLs) == 0 {
+		return "", 0, nil, fmt.Errorf("%w: no storage nodes configured", errStorageUnavailable)
+	}
 	limited := io.LimitReader(body, maxObject+1)
 	c, err := chunker.New(limited, g.Chunking)
 	if err != nil {
@@ -230,17 +239,22 @@ func (g *Gateway) storeBody(ctx context.Context, sessionID string, body io.Reade
 		if err := g.stageChunk(ctx, sessionID, ordinal, digest, int64(len(data))); err != nil {
 			return "", 0, nil, err
 		}
-		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPut, g.NodeURL+"/chunks/"+digest, bytes.NewReader(data))
-		if reqErr != nil {
-			return "", 0, nil, reqErr
-		}
-		resp, reqErr := g.Client.Do(req)
-		if reqErr != nil {
-			return "", 0, nil, fmt.Errorf("%w: %v", errStorageUnavailable, reqErr)
-		}
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusCreated {
-			return "", 0, nil, fmt.Errorf("%w: rejected chunk", errStorageUnavailable)
+		for _, nodeURL := range g.NodeURLs {
+			req, reqErr := http.NewRequestWithContext(ctx, http.MethodPut, nodeURL+"/chunks/"+digest, bytes.NewReader(data))
+			if reqErr != nil {
+				return "", 0, nil, reqErr
+			}
+			resp, reqErr := g.Client.Do(req)
+			if reqErr != nil {
+				return "", 0, nil, fmt.Errorf("%w: %v", errStorageUnavailable, reqErr)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusCreated {
+				return "", 0, nil, fmt.Errorf("%w: rejected chunk", errStorageUnavailable)
+			}
+			if err := g.recordReplica(ctx, digest, nodeURL); err != nil {
+				return "", 0, nil, err
+			}
 		}
 		if err := g.verifyStagedChunk(ctx, sessionID, ordinal); err != nil {
 			return "", 0, nil, err
@@ -280,6 +294,10 @@ func (g *Gateway) stageChunk(ctx context.Context, session string, ordinal int, d
 		return err
 	}
 	return tx.Commit()
+}
+func (g *Gateway) recordReplica(ctx context.Context, digest, nodeURL string) error {
+	_, err := g.DB.ExecContext(ctx, `INSERT INTO chunk_replicas(digest,node_id) VALUES($1,$2) ON CONFLICT(digest,node_id) DO UPDATE SET verified_at=now()`, digest, nodeURL)
+	return err
 }
 func (g *Gateway) verifyStagedChunk(ctx context.Context, session string, ordinal int) error {
 	res, err := g.DB.ExecContext(ctx, `UPDATE upload_session_chunks SET verified=true WHERE session_id=$1 AND ordinal=$2`, session, ordinal)
@@ -343,25 +361,9 @@ func (g *Gateway) readObject(ctx context.Context, b, k, etag string, size int64)
 		if err := rows.Scan(&digest, &chunkLen); err != nil {
 			return nil, err
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, g.NodeURL+"/chunks/"+digest, nil)
+		chunk, err := g.readChunk(ctx, digest, chunkLen)
 		if err != nil {
 			return nil, err
-		}
-		resp, err := g.Client.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		chunk, readErr := io.ReadAll(io.LimitReader(resp.Body, chunker.MaxSize+1))
-		resp.Body.Close()
-		if readErr != nil {
-			return nil, readErr
-		}
-		if resp.StatusCode != 200 {
-			return nil, fmt.Errorf("storage node status %d", resp.StatusCode)
-		}
-		sum := sha256.Sum256(chunk)
-		if hex.EncodeToString(sum[:]) != digest || int64(len(chunk)) != chunkLen {
-			return nil, errors.New("chunk digest or length mismatch")
 		}
 		_, _ = whole.Write(chunk)
 		data = append(data, chunk...)
@@ -373,6 +375,62 @@ func (g *Gateway) readObject(ctx context.Context, b, k, etag string, size int64)
 		return nil, errors.New("object manifest integrity check failed")
 	}
 	return data, nil
+}
+
+func (g *Gateway) readChunk(ctx context.Context, digest string, expected int64) ([]byte, error) {
+	rows, err := g.DB.QueryContext(ctx, `SELECT node_id FROM chunk_replicas WHERE digest=$1 ORDER BY node_id`, digest)
+	if err != nil {
+		return nil, err
+	}
+	var nodes []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		nodes = append(nodes, n)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	if len(nodes) == 0 {
+		nodes = g.NodeURLs
+	}
+	var lastErr error
+	for _, nodeURL := range nodes {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, nodeURL+"/chunks/"+digest, nil)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := g.Client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, chunker.MaxSize+1))
+		resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			lastErr = fmt.Errorf("node %s status %d", nodeURL, resp.StatusCode)
+			continue
+		}
+		sum := sha256.Sum256(data)
+		if hex.EncodeToString(sum[:]) != digest || int64(len(data)) != expected {
+			lastErr = errors.New("replica digest or length mismatch")
+			continue
+		}
+		return data, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no replicas recorded")
+	}
+	return nil, lastErr
 }
 
 type bucketXML struct {

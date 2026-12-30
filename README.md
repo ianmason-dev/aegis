@@ -1,6 +1,6 @@
 # Aegis
 
-Aegis is an educational object-storage project in Go. The first milestone is a local HTTP service backed by PostgreSQL and one disk-backed storage node. It is not production storage and does not claim full S3 compatibility or machine-level durability.
+Aegis is an educational object-storage project in Go. The first milestone is a local HTTP service backed by PostgreSQL and three disk-backed storage-node processes. It is not production storage and does not claim full S3 compatibility or machine-level durability.
 
 ## Current slice
 
@@ -38,4 +38,4 @@ python3 tests/integration/smoke.py
 
 ## Limitations
 
-This is a local single-gateway, single-database, single-node system. There is no replication, node repair, garbage collection, object versioning, range reads, multipart upload, or SigV4 authentication yet. The fixed development database password is only for local Compose. Do not expose this service to a network.
+This is a local single-gateway, single-database system with three storage-node processes. Writes require all three configured local nodes to acknowledge each chunk. Reads can fall back to another verified replica. There is no node health controller or automatic repair yet. The three nodes share one host and are not independent failure domains. Object versioning, range reads, multipart upload, and SigV4 authentication are also not implemented. The fixed development database password is only for local Compose. Do not expose this service to a network.
