@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -123,7 +124,18 @@ func (g *Gateway) object(w http.ResponseWriter, r *http.Request, b, k string) {
 	}
 	switch r.Method {
 	case http.MethodPut:
-		etag, total, chunks, err := g.storeBody(r.Context(), r.Body)
+		sessionID, err := g.beginUpload(r.Context(), b, k)
+		if err != nil {
+			http.Error(w, "metadata unavailable", 503)
+			return
+		}
+		finished := false
+		defer func() {
+			if !finished {
+				_ = g.abortUpload(context.Background(), sessionID)
+			}
+		}()
+		etag, total, chunks, err := g.storeBody(r.Context(), sessionID, r.Body)
 		if err != nil {
 			status := http.StatusBadRequest
 			if errors.Is(err, errStorageUnavailable) {
@@ -135,10 +147,11 @@ func (g *Gateway) object(w http.ResponseWriter, r *http.Request, b, k string) {
 			http.Error(w, err.Error(), status)
 			return
 		}
-		if err := g.commit(r.Context(), b, k, etag, total, chunks); err != nil {
+		if err := g.commit(r.Context(), sessionID, b, k, etag, total, chunks); err != nil {
 			http.Error(w, "metadata commit failed", 503)
 			return
 		}
+		finished = true
 		w.Header().Set("ETag", `"`+etag+`"`)
 		w.WriteHeader(200)
 	case http.MethodGet, http.MethodHead:
@@ -188,7 +201,7 @@ type manifestChunk struct {
 	size   int64
 }
 
-func (g *Gateway) storeBody(ctx context.Context, body io.Reader) (string, int64, []manifestChunk, error) {
+func (g *Gateway) storeBody(ctx context.Context, sessionID string, body io.Reader) (string, int64, []manifestChunk, error) {
 	limited := io.LimitReader(body, maxObject+1)
 	c, err := chunker.New(limited, g.Chunking)
 	if err != nil {
@@ -213,6 +226,10 @@ func (g *Gateway) storeBody(ctx context.Context, body io.Reader) (string, int64,
 		total += int64(len(data))
 		sum := sha256.Sum256(data)
 		digest := hex.EncodeToString(sum[:])
+		ordinal := len(chunks)
+		if err := g.stageChunk(ctx, sessionID, ordinal, digest, int64(len(data))); err != nil {
+			return "", 0, nil, err
+		}
 		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPut, g.NodeURL+"/chunks/"+digest, bytes.NewReader(data))
 		if reqErr != nil {
 			return "", 0, nil, reqErr
@@ -225,17 +242,73 @@ func (g *Gateway) storeBody(ctx context.Context, body io.Reader) (string, int64,
 		if resp.StatusCode != http.StatusCreated {
 			return "", 0, nil, fmt.Errorf("%w: rejected chunk", errStorageUnavailable)
 		}
+		if err := g.verifyStagedChunk(ctx, sessionID, ordinal); err != nil {
+			return "", 0, nil, err
+		}
 		chunks = append(chunks, manifestChunk{digest: digest, size: int64(len(data))})
 	}
 	return hex.EncodeToString(whole.Sum(nil)), total, chunks, nil
 }
 
-func (g *Gateway) commit(ctx context.Context, b, k, etag string, size int64, manifest []manifestChunk) error {
+func (g *Gateway) beginUpload(ctx context.Context, b, k string) (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	id := hex.EncodeToString(raw[:])
+	_, err := g.DB.ExecContext(ctx, `INSERT INTO upload_sessions(id,bucket,object_key,expires_at) VALUES($1,$2,$3,now()+interval '1 hour')`, id, b, k)
+	return id, err
+}
+func (g *Gateway) abortUpload(ctx context.Context, id string) error {
+	_, err := g.DB.ExecContext(ctx, `DELETE FROM upload_sessions WHERE id=$1`, id)
+	return err
+}
+func (g *Gateway) stageChunk(ctx context.Context, session string, ordinal int, digest string, size int64) error {
 	tx, err := g.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `INSERT INTO chunks(digest,size,unreferenced_at) VALUES($1,$2,NULL) ON CONFLICT(digest) DO UPDATE SET unreferenced_at=NULL WHERE chunks.size=EXCLUDED.size`, digest, size)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return errors.New("digest is already registered with a different size")
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO upload_session_chunks(session_id,ordinal,digest,chunk_size) VALUES($1,$2,$3,$4)`, session, ordinal, digest, size); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+func (g *Gateway) verifyStagedChunk(ctx context.Context, session string, ordinal int) error {
+	res, err := g.DB.ExecContext(ctx, `UPDATE upload_session_chunks SET verified=true WHERE session_id=$1 AND ordinal=$2`, session, ordinal)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n != 1 {
+		return errors.New("staged upload record disappeared")
+	}
+	return nil
+}
+func (g *Gateway) commit(ctx context.Context, sessionID, b, k, etag string, size int64, manifest []manifestChunk) error {
+	tx, err := g.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var session string
+	if err = tx.QueryRowContext(ctx, `SELECT id FROM upload_sessions WHERE id=$1 AND bucket=$2 AND object_key=$3 AND expires_at>now() FOR UPDATE`, sessionID, b, k).Scan(&session); err != nil {
+		return err
+	}
+	var staged int
+	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM upload_session_chunks WHERE session_id=$1 AND verified=true`, sessionID).Scan(&staged); err != nil {
+		return err
+	}
+	if staged != len(manifest) {
+		return errors.New("not all upload chunks were verified")
+	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO objects(bucket,object_key,digest,size) VALUES($1,$2,$3,$4) ON CONFLICT(bucket,object_key) DO UPDATE SET digest=EXCLUDED.digest,size=EXCLUDED.size,updated_at=now()`, b, k, etag, size); err != nil {
 		return err
 	}
@@ -243,16 +316,15 @@ func (g *Gateway) commit(ctx context.Context, b, k, etag string, size int64, man
 		return err
 	}
 	for i, chunk := range manifest {
-		res, execErr := tx.ExecContext(ctx, `INSERT INTO chunks(digest,size) VALUES($1,$2) ON CONFLICT(digest) DO UPDATE SET size=chunks.size WHERE chunks.size=EXCLUDED.size`, chunk.digest, chunk.size)
-		if execErr != nil {
-			return execErr
-		}
-		if n, _ := res.RowsAffected(); n != 1 {
-			return errors.New("digest is already registered with a different size")
+		if _, err = tx.ExecContext(ctx, `UPDATE chunks SET unreferenced_at=NULL WHERE digest=$1 AND size=$2`, chunk.digest, chunk.size); err != nil {
+			return err
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO object_chunks(bucket,object_key,ordinal,digest,chunk_size) VALUES($1,$2,$3,$4,$5)`, b, k, i, chunk.digest, chunk.size); err != nil {
 			return err
 		}
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM upload_sessions WHERE id=$1`, sessionID); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

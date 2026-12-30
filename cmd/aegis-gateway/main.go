@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"log"
 	"net/http"
@@ -23,7 +24,7 @@ func main() {
 	if err := db.Ping(); err != nil {
 		log.Fatalf("connect to metadata database: %v", err)
 	}
-	for _, name := range []string{"001_init.sql", "002_manifest_chunk_sizes.sql"} {
+	for _, name := range []string{"001_init.sql", "002_manifest_chunk_sizes.sql", "003_upload_sessions.sql"} {
 		migration, err := os.ReadFile(env("AEGIS_MIGRATION_DIR", "migrations") + "/" + name)
 		if err != nil {
 			log.Fatal(err)
@@ -33,8 +34,11 @@ func main() {
 		}
 	}
 	addr := env("AEGIS_LISTEN", ":8080")
+	gateway := api.New(db, env("AEGIS_STORAGE_URL", "http://localhost:8081"), env("AEGIS_CHUNKING", "fastcdc"))
+	ctx := context.Background()
+	go gateway.RunGarbageCollector(ctx, 30*time.Second)
 	log.Printf("Aegis gateway listening on %s", addr)
-	log.Fatal(http.ListenAndServe(addr, api.New(db, env("AEGIS_STORAGE_URL", "http://localhost:8081"), env("AEGIS_CHUNKING", "fastcdc"))))
+	log.Fatal(http.ListenAndServe(addr, gateway))
 }
 func env(k, fallback string) string {
 	if v := os.Getenv(k); v != "" {

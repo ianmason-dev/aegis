@@ -4,7 +4,7 @@ Aegis is an educational object-storage project in Go. The first milestone is a l
 
 ## Current slice
 
-Implemented so far: local bucket create/delete, object PUT/GET/HEAD/DELETE, bucket and object listing, SHA-256 verification at the storage node and gateway, PostgreSQL metadata, and a 64 MiB request limit. Objects use FastCDC by default (256 KiB minimum, 1 MiB average, 4 MiB maximum; set `AEGIS_CHUNKING=fixed` in Compose to use the 1 MiB comparison baseline) with ordered manifests and SHA-256 chunk identity/integrity. Identical chunks are stored once by digest; physical garbage collection and deduplication metrics come later. The endpoint does not implement AWS Signature Version 4. Bindings are restricted to localhost by the Compose file.
+Implemented so far: local bucket create/delete, object PUT/GET/HEAD/DELETE, bucket and object listing, SHA-256 verification at the storage node and gateway, PostgreSQL metadata, and a 64 MiB request limit. Objects use FastCDC by default (256 KiB minimum, 1 MiB average, 4 MiB maximum; set `AEGIS_CHUNKING=fixed` in Compose to use the 1 MiB comparison baseline) with ordered manifests and SHA-256 chunk identity/integrity. Identical chunks are stored once by digest; deduplicated chunks are tracked by the manifest; unreachable chunks are held for a five-minute grace period before the gateway garbage collector reclaims them. The endpoint does not implement AWS Signature Version 4. Bindings are restricted to localhost by the Compose file.
 
 ## Run locally
 

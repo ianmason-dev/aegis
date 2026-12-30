@@ -3,6 +3,8 @@ package storage
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -47,5 +49,20 @@ func TestPutRejectsWrongDigestAndPath(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("invalid write created files under %s", filepath.Clean(node.Root))
+	}
+}
+
+func TestDeleteIsIdempotentAndDigestScoped(t *testing.T) {
+	node := Node{Root: t.TempDir()}
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest("DELETE", "/"+strings.Repeat("a", 64), nil)
+	node.ServeHTTP(w, req)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("first delete status=%d", w.Code)
+	}
+	w = httptest.NewRecorder()
+	node.ServeHTTP(w, req.Clone(req.Context()))
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("second delete status=%d", w.Code)
 	}
 }

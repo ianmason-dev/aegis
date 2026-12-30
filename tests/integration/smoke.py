@@ -84,6 +84,7 @@ def main():
         assert response.status == 204
 
     # A storage outage must not publish metadata for a failed upload.
+    with request("PUT", f"/{BUCKET}"): pass
     subprocess.run(["docker", "compose", "-f", "deploy/docker-compose.yml", "stop", "storage"], check=True, capture_output=True)
     try:
         try:
@@ -98,6 +99,7 @@ def main():
         raise AssertionError("failed upload became visible")
     except urllib.error.HTTPError as error:
         assert error.code == 404
+    with request("DELETE", f"/{BUCKET}"): pass
     print("Aegis integration smoke passed")
 
 if __name__ == "__main__":

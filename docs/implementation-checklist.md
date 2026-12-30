@@ -29,7 +29,8 @@
 
 - [x] Integrate FastCDC with 256 KiB minimum, 1 MiB average, 4 MiB maximum, plus a fixed-size comparison mode.
 - [x] Add ordered chunk manifests and deduplication by SHA-256 digest.
-- [ ] Add safe concurrent reachability and delayed garbage collection.
+- [x] Add durable upload-session staging references and delayed reachability-based chunk garbage collection with a five-minute grace period.
+- [ ] Add direct collector fault tests for a node outage during deletion and a session/GC race.
 - [x] Test deterministic bounds, insertion/deletion reuse, identical uploads, binary/empty files, concurrent overwrites, storage outage, and delete.
 - [ ] Test concurrent overlapping uploads and garbage-collection races.
 - [ ] Compare CDC with fixed-size chunking on controlled inputs.
