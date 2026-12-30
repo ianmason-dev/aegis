@@ -1,10 +1,14 @@
 # Aegis
 
+![Go 1.25+](https://img.shields.io/badge/Go-1.25%2B-00ADD8?logo=go&logoColor=white)
+![Project status](https://img.shields.io/badge/status-in%20development-yellow)
+[![GitHub stars](https://img.shields.io/github/stars/ianmason-dev/aegis?style=social)](https://github.com/ianmason-dev/aegis/stargazers)
+
 Aegis is a Go object-storage project exploring content-defined chunking, deduplication, replication, and repair. It exposes a small S3-style HTTP API and stores chunk bytes on separate storage-node processes.
 
 > **Status:** active portfolio project. The local object API, chunking, upload staging, and garbage collection have passed earlier Compose smoke checks. The current four-node placement and repair changes still need a fresh end-to-end run; Docker Desktop on the development Mac is out of disk space. This project is not production storage and does not claim full S3 compatibility or machine-level durability.
 
-## Architecture
+## 🏗️ Architecture
 
 ```mermaid
 flowchart LR
@@ -26,7 +30,7 @@ The four nodes run on one Docker host. They help test process failures, but they
 
 See the [architecture overview](docs/architecture/overview.md) and [decision records](docs/decisions/) for design details and trade-offs.
 
-## Quick start
+## 🚀 Quick start
 
 Requirements: Go 1.25 or newer, Docker Desktop, and Docker Compose.
 
@@ -55,7 +59,7 @@ curl -i -X DELETE http://127.0.0.1:8080/demo
 
 Stop the services with `docker compose -f deploy/docker-compose.yml down`. Named volumes remain, so local data is preserved.
 
-## Supported API subset
+## ✅ Supported API subset
 
 | Operation | Request | Notes |
 | --- | --- | --- |
@@ -70,7 +74,7 @@ Stop the services with `docker compose -f deploy/docker-compose.yml down`. Named
 
 The API does not implement AWS Signature Version 4. It is not suitable for network exposure. Multipart uploads, range reads, versioning, ACLs, encryption, and full S3 compatibility are not implemented.
 
-## Development checks
+## 🧪 Development checks
 
 Unit tests run without Docker:
 
@@ -93,7 +97,7 @@ go test ./benchmarks/chunking -run '^$' -bench . -benchmem -count 5
 
 No benchmark results are claimed yet. See [benchmark methodology](benchmarks/README.md).
 
-## Current limitations
+## ⚠️ Current limitations
 
 - Four Compose nodes share one host and one Docker daemon.
 - The target replication factor is fixed at three; placement changes and automatic removal of extra replicas are not implemented.
